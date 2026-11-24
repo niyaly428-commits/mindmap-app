@@ -3,7 +3,7 @@ import { createMap, setTitle, syncRootWithTitle } from '../model/tree';
 import { createNextDayMap, nextDayTitle } from '../model/nextDay';
 import { createId } from '../model/tree';
 import type { MindMapDoc, MindMapSummary } from '../model/types';
-import { addDaysToDateKey, dailyMapTitle, dateKeyToLocalDate, mapDateOf, sortTimelineMaps } from '../model/timeline';
+import { addDaysToDateKey, dailyMapTitle, dateKeyToLocalDate, jstTodayDateKey, mapDateOf, sortTimelineMaps } from '../model/timeline';
 
 function notifyLocalChange() {
   if (typeof window !== 'undefined') window.dispatchEvent(new Event('mindmap:local-change'));
@@ -41,20 +41,23 @@ export function createMapRepository(db: MindMapDB = defaultDb) {
       if (created) notifyLocalChange();
       return doc;
     },
-    /** Creates the next day's map from `id` (the source map is left untouched). */
-    async createNextDay(id: string): Promise<MindMapDoc | undefined> {
+    /**
+     * Creates tomorrow's map (relative to the current JST date, not the source map's date)
+     * from `id`. The source map is left untouched.
+     */
+    async createNextDay(id: string, now = new Date()): Promise<MindMapDoc | undefined> {
       return db.transaction('rw', db.maps, db.assets, async () => {
         const source = await db.maps.get(id);
         if (!source) return undefined;
         const sourceDate = mapDateOf(source);
-        const targetDate = addDaysToDateKey(sourceDate, 1);
+        const targetDate = addDaysToDateKey(jstTodayDateKey(now), 1);
         const existing = (await db.maps.toArray())
           .filter((candidate) => mapDateOf(candidate) === targetDate)
           .sort((a, b) => Number(b.mapDate === targetDate) - Number(a.mapDate === targetDate) || a.createdAt - b.createdAt)[0];
         if (existing) return existing;
         const generated = createNextDayMap(source);
         const doc = {
-          ...setTitle(generated, nextDayTitle(source.title, dateKeyToLocalDate(sourceDate))),
+          ...setTitle(generated, nextDayTitle(source.title, dateKeyToLocalDate(sourceDate), dateKeyToLocalDate(targetDate))),
           mapDate: targetDate,
         };
         for (const node of Object.values(doc.nodes)) {

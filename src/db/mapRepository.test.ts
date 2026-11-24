@@ -42,7 +42,7 @@ describe('mapRepository (IndexedDB)', () => {
     await r.save(addChild(src, src.rootId, '外注').doc);
     const before = await db.maps.get(src.id);
 
-    const next = (await r.createNextDay(src.id))!;
+    const next = (await r.createNextDay(src.id, new Date('2026-09-29T12:00:00+09:00')))!;
     expect(next.title).toBe('タスク_9月30日');
     expect(await db.maps.get(src.id)).toEqual(before);
     const stored = (await r.get(next.id))!;
@@ -74,10 +74,45 @@ describe('mapRepository (IndexedDB)', () => {
     const source = await r.createForDate('2026-09-29');
     const sourceSnapshot = structuredClone(source);
     const existingTarget = await r.createForDate('2026-09-30');
-    const next = await r.createNextDay(source.id);
+    const next = await r.createNextDay(source.id, new Date('2026-09-29T12:00:00+09:00'));
     expect(next?.id).toBe(existingTarget.id);
     expect(await db.maps.count()).toBe(2);
     expect(await db.maps.get(source.id)).toEqual(sourceSnapshot);
+  });
+
+  it.each([
+    ['2026-11-02', '2026-11-24T10:00:00+09:00', '2026-11-25', 'タスク_11月25日'],
+    ['2026-11-24', '2026-11-24T10:00:00+09:00', '2026-11-25', 'タスク_11月25日'],
+    ['2026-11-25', '2026-11-25T10:00:00+09:00', '2026-11-26', 'タスク_11月26日'],
+    ['2026-11-30', '2026-11-30T10:00:00+09:00', '2026-12-01', 'タスク_12月1日'],
+    ['2026-12-31', '2026-12-31T10:00:00+09:00', '2027-01-01', 'タスク_1月1日'],
+    // JST day boundaries: 00:30 JST is still the previous day in UTC, 23:59 JST is the same day.
+    ['2026-11-02', '2026-11-23T15:30:00Z', '2026-11-25', 'タスク_11月25日'],
+    ['2026-11-02', '2026-11-24T14:59:59Z', '2026-11-25', 'タスク_11月25日'],
+    ['2026-11-02', '2026-11-24T15:00:00Z', '2026-11-26', 'タスク_11月26日'],
+  ])('creates the next day from the current JST date, not the source date (source %s, now %s)', async (sourceDate, now, targetDate, title) => {
+    db = new MindMapDB(`test-${Math.random()}`);
+    const r = repo();
+    const source = await r.createForDate(sourceDate);
+    const withTask = addChild(source, source.rootId, '継続タスク').doc;
+    await r.save(withTask);
+    const sourceSnapshot = await db.maps.get(source.id);
+    const next = (await r.createNextDay(source.id, new Date(now)))!;
+    expect(next.id).not.toBe(source.id);
+    expect(next.mapDate).toBe(targetDate);
+    expect(next.title).toBe(title);
+    expect(next.nodes[next.rootId].text).toBe(title);
+    expect(next.nodes[next.rootId].children.map((id) => next.nodes[id].text)).toEqual(['継続タスク']);
+    expect(await db.maps.get(source.id)).toEqual(sourceSnapshot);
+  });
+
+  it('keeps the source title format while using the current JST date', async () => {
+    db = new MindMapDB(`test-${Math.random()}`);
+    const r = repo();
+    const source = await r.create('2026/11/02 作業');
+    const next = (await r.createNextDay(source.id, new Date('2026-11-24T09:00:00+09:00')))!;
+    expect(next.title).toBe('2026/11/25 作業');
+    expect(next.mapDate).toBe('2026-11-25');
   });
 
   it('saves daily report text outside map editing and preserves it during regular autosaves', async () => {

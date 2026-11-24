@@ -14,6 +14,15 @@ export const dateKeyOf = (date: Date): string => {
 
 export const todayDateKey = (now = new Date()): string => dateKeyOf(now);
 
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** Today's calendar date in Japan Standard Time (UTC+9, no DST), independent of the runtime time zone. */
+export function jstTodayDateKey(now = new Date()): string {
+  const jst = new Date(now.getTime() + JST_OFFSET_MS);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${jst.getUTCFullYear()}-${pad(jst.getUTCMonth() + 1)}-${pad(jst.getUTCDate())}`;
+}
+
 export function addDaysToDateKey(key: string, days: number): string {
   const [year, month, day] = key.split('-').map(Number);
   const date = new Date(year, month - 1, day + days);

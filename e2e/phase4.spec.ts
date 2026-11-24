@@ -243,6 +243,8 @@ test('dragging a task moves it, reparenting updates its connector, and pane sele
 });
 
 test('completed routine tasks are carried into the next map unfinished with their routine marker', async ({ page }) => {
+  // 「次の日を作成」 uses the current JST date, so pin today to 2026-09-29.
+  await page.clock.setFixedTime(new Date('2026-09-29T12:00:00+09:00'));
   await newMap(page);
   await page.getByLabel('マップのタイトル').fill('Routine_9/29');
   await page.getByLabel('マップのタイトル').press('Enter');

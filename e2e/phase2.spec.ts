@@ -155,6 +155,8 @@ test('context menu: status, memo (with URL) and link are shown, editable and per
 });
 
 test('create the next day map carrying over unfinished main topics', async ({ page }) => {
+  // 「次の日を作成」 uses the current JST date, so pin today to 2026-09-29.
+  await page.clock.setFixedTime(new Date('2026-09-29T12:00:00+09:00'));
   await newMap(page);
   const title = page.getByLabel('マップのタイトル');
   await title.fill('タスク_9月29日');

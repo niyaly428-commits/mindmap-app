@@ -29,6 +29,21 @@ describe('nextDayTitle', () => {
   });
 });
 
+describe('nextDayTitle with an explicit target date', () => {
+  const nov2 = new Date(2026, 10, 2);
+  it.each([
+    ['タスク_11月2日', new Date(2026, 10, 25), 'タスク_11月25日'],
+    ['タスク_11月30日', new Date(2026, 11, 1), 'タスク_12月1日'],
+    ['2026年12月31日', new Date(2027, 0, 1), '2027年1月1日'],
+    ['2026/11/02 作業', new Date(2026, 10, 25), '2026/11/25 作業'],
+    ['2026-12-31', new Date(2027, 0, 1), '2027-01-01'],
+    ['日報 11/2', new Date(2026, 10, 25), '日報 11/25'],
+    ['旅行計画', new Date(2026, 10, 25), 'タスク_11月25日'],
+  ])('%s -> %s', (input, target, expected) => {
+    expect(nextDayTitle(input, nov2, target)).toBe(expected);
+  });
+});
+
 describe('createNextDayMap', () => {
   /**
    * 外注 □ (A ☑, B □, C ☑) — unfinished, carried over as a whole

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mapDateOf, sortTimelineMaps, addDaysToDateKey, groupTimelineMaps } from './timeline';
+import { mapDateOf, sortTimelineMaps, addDaysToDateKey, groupTimelineMaps, jstTodayDateKey } from './timeline';
 
 describe('daily timeline dates', () => {
   it('sorts newest dates first and keeps same-day maps stable by update time', () => {
@@ -57,4 +57,16 @@ describe('daily timeline dates', () => {
     expect(groups.olderMonths[1].maps.map((map) => map.id)).toEqual(['sep-new', 'sep-old']);
   });
 
+});
+
+describe('jstTodayDateKey', () => {
+  it.each([
+    ['2026-11-24T10:00:00+09:00', '2026-11-24'],
+    ['2026-11-23T15:00:00Z', '2026-11-24'],
+    ['2026-11-24T14:59:59Z', '2026-11-24'],
+    ['2026-11-24T15:00:00Z', '2026-11-25'],
+    ['2026-12-31T15:00:00Z', '2027-01-01'],
+  ])('%s -> %s', (now, expected) => {
+    expect(jstTodayDateKey(new Date(now))).toBe(expected);
+  });
 });
