@@ -3,6 +3,16 @@ import { db as defaultDb, type DeviceRole, type DeviceSettings, type MindMapDB }
 export const DEVICE_SETTINGS_ID = 'local';
 export const WORK_ROLE_CONFIRMATION = '仕事PC';
 
+export interface FirstSyncScope {
+  userId: string;
+  projectUrl: string;
+}
+
+/** Accepts full-width Latin letters and ignores surrounding spaces. */
+export function isWorkRoleConfirmation(value: string): boolean {
+  return value.normalize('NFKC').trim() === WORK_ROLE_CONFIRMATION;
+}
+
 export const UNREGISTERED_DEVICE_ERROR = 'このPCの役割が登録されていません。登録するまで、クラウドの読み込みとアップロードはできません。';
 export const BOOTSTRAP_ROLE_ERROR = '仕事PCとして登録された端末だけが、初回アップロードできます。未登録の端末と自宅PCからはアップロードできません。';
 export const BIDIRECTIONAL_BLOCKED_ERROR = 'このPCの初回同期が完了するまで、双方向同期は始まりません。';
@@ -24,7 +34,15 @@ function normalize(row: DeviceSettings | undefined): DeviceSettings | undefined 
     registeredAt: typeof row.registeredAt === 'number' ? row.registeredAt : 0,
     cloudInitializedAtRegistration: typeof row.cloudInitializedAtRegistration === 'boolean' ? row.cloudInitializedAtRegistration : null,
     firstSyncCompletedAt: typeof row.firstSyncCompletedAt === 'number' ? row.firstSyncCompletedAt : null,
+    firstSyncUserId: typeof row.firstSyncUserId === 'string' ? row.firstSyncUserId : null,
+    firstSyncProjectUrl: typeof row.firstSyncProjectUrl === 'string' ? row.firstSyncProjectUrl : null,
   };
+}
+
+/** True only when this sign-in and this Supabase project are the ones that finished first sync. */
+export function firstSyncIsComplete(settings: DeviceSettings | null | undefined, scope: FirstSyncScope | null | undefined): boolean {
+  if (!settings || settings.firstSyncCompletedAt == null || !scope) return false;
+  return settings.firstSyncUserId === scope.userId && settings.firstSyncProjectUrl === scope.projectUrl;
 }
 
 export async function getDeviceSettings(local: MindMapDB = defaultDb): Promise<DeviceSettings | undefined> {
@@ -45,16 +63,23 @@ export async function saveDeviceRole(
     registeredAt: now,
     cloudInitializedAtRegistration,
     firstSyncCompletedAt: current?.firstSyncCompletedAt ?? null,
+    firstSyncUserId: current?.firstSyncUserId ?? null,
+    firstSyncProjectUrl: current?.firstSyncProjectUrl ?? null,
   };
   await local.deviceSettings.put(next);
   return next;
 }
 
-export async function markFirstSyncCompleted(local: MindMapDB, now = Date.now()): Promise<void> {
+export async function markFirstSyncCompleted(local: MindMapDB, scope: FirstSyncScope, now = Date.now()): Promise<void> {
   const current = await getDeviceSettings(local);
   if (!current) throw new Error(UNREGISTERED_DEVICE_ERROR);
-  if (current.firstSyncCompletedAt != null) return;
-  await local.deviceSettings.put({ ...current, firstSyncCompletedAt: now });
+  if (firstSyncIsComplete(current, scope)) return;
+  await local.deviceSettings.put({
+    ...current,
+    firstSyncCompletedAt: now,
+    firstSyncUserId: scope.userId,
+    firstSyncProjectUrl: scope.projectUrl,
+  });
 }
 
 export function assertCanBootstrap(settings: DeviceSettings | null | undefined): void {
@@ -65,10 +90,14 @@ export function assertCanBootstrap(settings: DeviceSettings | null | undefined):
  * Automatic two-way sync runs only after this browser has a role and has finished
  * its own first sync (work-PC bootstrap, or a cloud download).
  */
-export function decideAutomaticSync(settings: DeviceSettings | null | undefined, cloudInitialized: boolean): AutomaticSyncDecision {
+export function decideAutomaticSync(
+  settings: DeviceSettings | null | undefined,
+  cloudInitialized: boolean,
+  scope: FirstSyncScope | null = null,
+): AutomaticSyncDecision {
   if (!settings) return { action: 'block', reason: 'unregistered' };
   if (!cloudInitialized) return { action: 'block', reason: 'needs-initial-choice' };
-  if (settings.firstSyncCompletedAt == null) return { action: 'block', reason: 'needs-first-download' };
+  if (!firstSyncIsComplete(settings, scope)) return { action: 'block', reason: 'needs-first-download' };
   return { action: 'bidirectional' };
 }
 
@@ -85,10 +114,14 @@ export function automaticSyncMessage(decision: Extract<AutomaticSyncDecision, { 
   }
 }
 
-export function visibleSyncAction(device: DeviceSettings | null | undefined, initialized: boolean | null): SyncPanelAction {
+export function visibleSyncAction(
+  device: DeviceSettings | null | undefined,
+  initialized: boolean | null,
+  scope: FirstSyncScope | null = null,
+): SyncPanelAction {
   if (!device) return 'register-role';
   if (initialized == null) return 'checking';
   if (!initialized) return device.role === 'work' ? 'work-bootstrap' : 'home-download-only';
-  if (device.firstSyncCompletedAt == null) return 'first-download';
+  if (!firstSyncIsComplete(device, scope)) return 'first-download';
   return 'bidirectional';
 }

@@ -1,6 +1,7 @@
 import { db as defaultDb, type MapAsset, type MindMapDB, type SyncBackup } from '../db/db';
 import type { MindMapDoc } from '../model/types';
-import { assertCanBootstrap, BIDIRECTIONAL_BLOCKED_ERROR, getDeviceSettings, markFirstSyncCompleted, UNREGISTERED_DEVICE_ERROR } from './deviceRole';
+import { assertCanBootstrap, BIDIRECTIONAL_BLOCKED_ERROR, firstSyncIsComplete, getDeviceSettings, markFirstSyncCompleted, UNREGISTERED_DEVICE_ERROR } from './deviceRole';
+import { supabaseProjectUrl } from './supabase';
 import type { CloudMapRecord, CloudSyncRemote } from './types';
 
 const idOf = () => crypto.randomUUID();
@@ -56,7 +57,7 @@ export async function uploadLocalAsMaster(
     await local.syncMeta.clear();
     await local.syncMeta.bulkPut(documents.map((doc) => ({ mapId: doc.id, syncedAt: doc.updatedAt })));
     await local.syncTombstones.clear();
-    await markFirstSyncCompleted(local);
+    await markFirstSyncCompleted(local, { userId, projectUrl: supabaseProjectUrl });
   });
 }
 
@@ -83,7 +84,7 @@ export async function downloadCloudAsMaster(
     await local.syncTombstones.clear();
     await local.syncMeta.clear();
     await local.syncMeta.bulkPut(rows.map((row) => ({ mapId: row.mapId, syncedAt: row.updatedAt })));
-    await markFirstSyncCompleted(local);
+    await markFirstSyncCompleted(local, { userId, projectUrl: supabaseProjectUrl });
   });
 }
 
@@ -93,7 +94,7 @@ export async function syncBidirectional(
   local: MindMapDB = defaultDb,
 ): Promise<number> {
   if (!(await remote.isInitialized())) throw new Error('初回同期の方向を選択してください。');
-  if (!(await getDeviceSettings(local))?.firstSyncCompletedAt) throw new Error(BIDIRECTIONAL_BLOCKED_ERROR);
+  if (!firstSyncIsComplete(await getDeviceSettings(local), { userId, projectUrl: supabaseProjectUrl })) throw new Error(BIDIRECTIONAL_BLOCKED_ERROR);
   const [localDocs, tombstones, remoteRows, localAssets, syncMeta] = await Promise.all([
     local.maps.toArray(), local.syncTombstones.toArray(), remote.listMaps(), local.assets.toArray(), local.syncMeta.toArray(),
   ]);

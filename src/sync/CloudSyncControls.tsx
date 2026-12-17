@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { cloudSyncConfigured } from './supabase';
+import { downloadBackupFile, exportBackup } from '../backup/backupFile';
+import { cloudSyncConfigured, supabaseProjectUrl } from './supabase';
 import { useCloudSyncStore } from './syncStore';
-import { visibleSyncAction, WORK_ROLE_CONFIRMATION, type DeviceRole, type DeviceSettings } from './deviceRole';
+import { isWorkRoleConfirmation, visibleSyncAction, type DeviceRole, type DeviceSettings, type FirstSyncScope } from './deviceRole';
 
 export function CloudSyncControls() {
   const session = useCloudSyncStore((state) => state.session);
@@ -15,7 +16,8 @@ export function CloudSyncControls() {
   useEffect(() => { if (open) void useCloudSyncStore.getState().reloadDevice(); }, [open]);
 
   const stateLabel = status === 'synced' ? 'Synced' : status === 'syncing' ? 'Syncing…' : status === 'offline' ? 'Offline' : status === 'error' ? 'Sync error' : session ? 'Setup sync' : 'Sign in';
-  const action = deviceLoaded ? visibleSyncAction(device, initialized) : 'checking';
+  const scope: FirstSyncScope | null = session ? { userId: session.user.id, projectUrl: supabaseProjectUrl } : null;
+  const action = deviceLoaded ? visibleSyncAction(device, initialized, scope) : 'checking';
   return <>
     <button className={`sync-trigger sync-${status}`} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => setOpen(true)} title={message} aria-label={`Cloud sync: ${stateLabel}`}>
       <span className="sync-indicator" aria-hidden />{stateLabel}
@@ -61,7 +63,7 @@ function RoleRegistration({ current }: { current: DeviceSettings | null }) {
 
   const commit = async (role: DeviceRole) => {
     setError('');
-    if (role === 'work' && phrase !== WORK_ROLE_CONFIRMATION) {
+    if (role === 'work' && !isWorkRoleConfirmation(phrase)) {
       setError('仕事PCとして登録するには、「仕事PC」と入力してください。');
       return;
     }
@@ -93,7 +95,7 @@ function RoleRegistration({ current }: { current: DeviceSettings | null }) {
         <label className="sync-confirm-label">確認のため「仕事PC」と入力
           <input aria-label="役割の確認" value={phrase} autoComplete="off" spellCheck={false} onChange={(event) => setPhrase(event.target.value)} />
         </label>
-        <button className="btn btn-primary" type="button" disabled={phrase !== WORK_ROLE_CONFIRMATION} onClick={() => void commit('work')}>仕事PCとして登録</button>
+        <button className="btn btn-primary" type="button" disabled={!isWorkRoleConfirmation(phrase)} onClick={() => void commit('work')}>仕事PCとして登録</button>
       </>}
       {changing && <button className="btn-link" type="button" onClick={() => { setChanging(false); setConfirmingWork(false); setError(''); }}>キャンセル</button>}
     </>}
@@ -108,7 +110,7 @@ function receiveCloud() {
 
 function WorkBootstrap() {
   const [phrase, setPhrase] = useState('');
-  const ready = phrase === WORK_ROLE_CONFIRMATION;
+  const ready = isWorkRoleConfirmation(phrase);
   return <div className="sync-bootstrap">
     <h3>初回同期</h3>
     <p>このPCは<strong>仕事PC</strong>です。ここにあるマップを、クラウドの正データとして一度だけアップロードできます。</p>
@@ -130,12 +132,51 @@ function HomeDownloadOnly() {
 }
 
 function FirstDownload({ role }: { role: DeviceRole }) {
+  const [promptOpen, setPromptOpen] = useState(false);
+  const [exportMessage, setExportMessage] = useState('');
+  const [exportError, setExportError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const exportNow = async () => {
+    setBusy(true);
+    setExportError('');
+    setExportMessage('');
+    try {
+      const file = await exportBackup();
+      downloadBackupFile(file);
+      setExportMessage('バックアップを書き出しました。このまま読み込めます。');
+    } catch (reason) {
+      setExportError(reason instanceof Error ? reason.message : '書き出しに失敗しました。');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const download = () => {
+    setPromptOpen(false);
+    void useCloudSyncStore.getState().downloadMaster().catch(() => undefined);
+  };
+
+  const continueWithoutExport = () => {
+    if (!window.confirm('バックアップを書き出さずに読み込みます。このPCのマップはクラウドの内容に置き換わります。今の内容は復旧用バックアップに残ります。よろしいですか？')) return;
+    download();
+  };
+
   return <div className="sync-bootstrap">
     <h3>初回の読み込み</h3>
     <p>{role === 'work'
       ? 'クラウドはすでに初期化されています。このブラウザでは、読み込みが終わるまで自動の双方向同期は始まりません。'
       : '自宅PCの初回同期は読み込みだけです。アップロードは行いません。'}</p>
-    <button className="btn" type="button" onClick={receiveCloud}>クラウドのデータをこのPCへ読み込む（受取PC）</button>
+    <button className="btn" type="button" onClick={() => { setPromptOpen(true); setExportMessage(''); setExportError(''); }}>クラウドのデータをこのPCへ読み込む（受取PC）</button>
+    {promptOpen && <div className="sync-backup-prompt" role="group" aria-label="読み込み前のバックアップ">
+      <p>読み込む前に、今のマップをファイルへ書き出せます。読み込みは、このPCのマップをクラウドの内容に置き換えます。</p>
+      <button className="btn btn-primary" type="button" disabled={busy} onClick={() => void exportNow()}>バックアップを書き出す</button>
+      {exportMessage && <p role="status">{exportMessage}</p>}
+      {exportError && <p className="sync-error" role="alert">{exportError}</p>}
+      {exportMessage && <button className="btn" type="button" onClick={download}>書き出したあとで読み込む</button>}
+      <button className="btn" type="button" onClick={continueWithoutExport}>書き出さずに読み込む</button>
+      <button className="btn-link" type="button" onClick={() => setPromptOpen(false)}>キャンセル</button>
+    </div>}
     <small>今のマップは復旧用バックアップに残してから、クラウドの内容に置き換わります。</small>
   </div>;
 }

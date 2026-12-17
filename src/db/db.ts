@@ -22,6 +22,10 @@ export interface DeviceSettings {
   cloudInitializedAtRegistration: boolean | null;
   /** Set only after this browser finishes bootstrap or the initial cloud download. */
   firstSyncCompletedAt: number | null;
+  /** Account that completed that first sync. A different sign-in does not inherit it. */
+  firstSyncUserId: string | null;
+  /** Supabase project URL that completed that first sync. */
+  firstSyncProjectUrl: string | null;
 }
 
 /**

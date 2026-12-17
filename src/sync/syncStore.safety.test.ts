@@ -15,7 +15,11 @@ const engine = vi.hoisted(() => ({
   syncBidirectional: vi.fn(),
 }));
 
-vi.mock('./supabase', () => ({ cloudSyncConfigured: true, supabase: { auth: {} } }));
+vi.mock('./supabase', () => ({
+  cloudSyncConfigured: true,
+  supabase: { auth: {} },
+  supabaseProjectUrl: 'https://project.supabase.co',
+}));
 vi.mock('./supabaseRemote', () => ({ supabaseRemote: remote }));
 vi.mock('./syncEngine', () => engine);
 
@@ -23,6 +27,7 @@ import type { Session } from '@supabase/supabase-js';
 import { db } from '../db/db';
 import { createMap } from '../model/tree';
 import { markFirstSyncCompleted, saveDeviceRole } from './deviceRole';
+import { supabaseProjectUrl } from './supabase';
 import { useCloudSyncStore } from './syncStore';
 
 const session = { user: { id: 'user-1', email: 'owner@example.com' } } as Session;
@@ -73,7 +78,7 @@ describe('sync store safety gates', () => {
     expect(useCloudSyncStore.getState().message).toMatch(/自動送信されません/);
 
     remote.isInitialized.mockResolvedValue(true);
-    await markFirstSyncCompleted(db, 10);
+    await markFirstSyncCompleted(db, { userId: 'user-1', projectUrl: supabaseProjectUrl }, 10);
     await useCloudSyncStore.getState().syncNow();
     expect(engine.syncBidirectional).toHaveBeenCalledOnce();
   });
@@ -89,7 +94,7 @@ describe('sync store safety gates', () => {
   it('changes the saved role without changing maps or a completed first sync', async () => {
     await db.maps.add(createMap('残す'));
     await saveDeviceRole(db, 'work', false, 1000);
-    await markFirstSyncCompleted(db, 2000);
+    await markFirstSyncCompleted(db, { userId: 'user-1', projectUrl: supabaseProjectUrl }, 2000);
     useCloudSyncStore.setState({ initialized: true });
     await useCloudSyncStore.getState().registerRole('home');
     expect(useCloudSyncStore.getState().device).toMatchObject({
@@ -100,5 +105,21 @@ describe('sync store safety gates', () => {
     expect(await db.maps.count()).toBe(1);
     expect(engine.syncBidirectional).not.toHaveBeenCalled();
     expect(engine.uploadLocalAsMaster).not.toHaveBeenCalled();
+  });
+
+  it('requires the same user and project URL before two-way sync', async () => {
+    await saveDeviceRole(db, 'home', true);
+    remote.isInitialized.mockResolvedValue(true);
+    await markFirstSyncCompleted(db, { userId: 'someone-else', projectUrl: supabaseProjectUrl }, 10);
+    await useCloudSyncStore.getState().syncNow();
+    expect(engine.syncBidirectional).not.toHaveBeenCalled();
+
+    await markFirstSyncCompleted(db, { userId: 'user-1', projectUrl: 'https://other.supabase.co' }, 11);
+    await useCloudSyncStore.getState().syncNow();
+    expect(engine.syncBidirectional).not.toHaveBeenCalled();
+
+    await markFirstSyncCompleted(db, { userId: 'user-1', projectUrl: supabaseProjectUrl }, 12);
+    await useCloudSyncStore.getState().syncNow();
+    expect(engine.syncBidirectional).toHaveBeenCalledOnce();
   });
 });

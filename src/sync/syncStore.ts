@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { Session } from '@supabase/supabase-js';
 import { db } from '../db/db';
-import { cloudSyncConfigured, supabase } from './supabase';
+import { cloudSyncConfigured, supabase, supabaseProjectUrl } from './supabase';
 import { supabaseRemote } from './supabaseRemote';
 import { downloadCloudAsMaster, syncBidirectional, uploadLocalAsMaster } from './syncEngine';
 import {
@@ -13,6 +13,7 @@ import {
   UNREGISTERED_DEVICE_ERROR,
   type DeviceRole,
   type DeviceSettings,
+  type FirstSyncScope,
 } from './deviceRole';
 
 export type SyncStatus = 'unconfigured' | 'signed-out' | 'needs-initial-choice' | 'syncing' | 'synced' | 'offline' | 'error';
@@ -55,7 +56,8 @@ async function refreshAndSync(set: (partial: Partial<CloudSyncState>) => void, g
     const initialized = await supabaseRemote.isInitialized();
     const device = await readDevice(set);
     set({ initialized });
-    const decision = decideAutomaticSync(device, initialized);
+    const scope: FirstSyncScope = { userId: session.user.id, projectUrl: supabaseProjectUrl };
+    const decision = decideAutomaticSync(device, initialized, scope);
     if (decision.action === 'block') {
       set({ status: 'needs-initial-choice', message: automaticSyncMessage(decision, device?.role ?? null) });
       return;

@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MindMapDB } from '../db/db';
 import { addChild, createMap } from '../model/tree';
 import { getDeviceSettings, markFirstSyncCompleted, saveDeviceRole } from '../sync/deviceRole';
-import { exportBackup, importBackupAsCopies, parseBackupFile } from './backupFile';
+import { BACKUP_DOWNLOAD_URL_LIFETIME_MS, backupFileDate, downloadBackupFile, exportBackup, importBackupAsCopies, parseBackupFile } from './backupFile';
 
 const databases: MindMapDB[] = [];
 function newDb() {
@@ -46,7 +46,7 @@ describe('backup export and import', () => {
     await target.maps.add(keep);
     await target.syncMeta.put({ mapId: keep.id, syncedAt: 9 });
     await saveDeviceRole(target, 'home', true, 8);
-    await markFirstSyncCompleted(target, 9);
+    await markFirstSyncCompleted(target, { userId: 'owner', projectUrl: 'https://example.supabase.co' }, 9);
 
     const imported = await importBackupAsCopies(file, target);
     expect(imported.addedCount).toBe(1);
@@ -105,5 +105,48 @@ describe('backup export and import', () => {
     const map = createMap('画像なし');
     await local.maps.add({ ...map, nodes: { ...map.nodes, [map.rootId]: { ...map.nodes[map.rootId], images: ['gone'] } } });
     await expect(exportBackup(local)).rejects.toThrow(/画像データが見つからない/);
+  });
+
+  it('names the file with the local calendar date, which is the next JST day while UTC is still the previous day', () => {
+    const instant = new Date('2026-12-16T15:30:00.000Z');
+    expect(instant.toISOString().slice(0, 10)).toBe('2026-12-16');
+    expect(backupFileDate(instant, 'Asia/Tokyo')).toBe('2026-12-17');
+    const localMidnight = new Date(2026, 11, 17, 0, 30);
+    expect(backupFileDate(localMidnight)).toBe('2026-12-17');
+  });
+
+  it('keeps the download URL until the browser has had time to start saving', () => {
+    vi.useFakeTimers();
+    const revoke = vi.fn();
+    const click = vi.fn();
+    let downloadName = '';
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:backup', revokeObjectURL: revoke });
+    vi.stubGlobal('document', {
+      createElement: () => ({
+        href: '',
+        set download(value: string) { downloadName = value; },
+        get download() { return downloadName; },
+        click,
+        remove: () => undefined,
+      }),
+      body: { appendChild: () => undefined },
+    });
+    try {
+      downloadBackupFile({
+        formatVersion: 1,
+        app: 'mindmap-app',
+        exportedAt: '2026-12-16T15:30:00.000Z',
+        maps: [],
+        assets: [],
+      }, new Date('2026-12-16T15:30:00.000Z'));
+      expect(click).toHaveBeenCalledOnce();
+      expect(downloadName).toBe(`mindmap-backup-${backupFileDate(new Date('2026-12-16T15:30:00.000Z'))}.json`);
+      expect(revoke).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(BACKUP_DOWNLOAD_URL_LIFETIME_MS);
+      expect(revoke).toHaveBeenCalledWith('blob:backup');
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });

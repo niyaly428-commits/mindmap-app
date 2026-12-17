@@ -283,14 +283,29 @@ export async function importBackupAsCopies(
   return { addedCount: copies.length, addedMapIds: copies.map((entry) => entry.copy.id) };
 }
 
-export function downloadBackupFile(file: BackupFile): void {
+/** How long the blob URL stays alive after the click, so the browser can start the download. */
+export const BACKUP_DOWNLOAD_URL_LIFETIME_MS = 10_000;
+
+/** Calendar date in the machine's local zone (JST when the PC is set to Japan). */
+export function backupFileDate(now = new Date(), timeZone?: string): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now);
+  const pick = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? '';
+  return `${pick('year')}-${pick('month')}-${pick('day')}`;
+}
+
+export function downloadBackupFile(file: BackupFile, now = new Date()): void {
   const blob = new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = `mindmap-backup-${file.exportedAt.slice(0, 10)}.json`;
+  anchor.download = `mindmap-backup-${backupFileDate(now)}.json`;
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(url);
+  globalThis.setTimeout(() => URL.revokeObjectURL(url), BACKUP_DOWNLOAD_URL_LIFETIME_MS);
 }
