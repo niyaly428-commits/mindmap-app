@@ -1,9 +1,14 @@
-import { db as defaultDb, type MapAsset, type MindMapDB } from '../db/db';
-import { createId } from '../model/tree';
+import { db as defaultDb, type MapAsset, type MindMapDB, type SyncBackup } from '../db/db';
+import { createId, setTitle } from '../model/tree';
 import type { MindMapDoc, MindNode } from '../model/types';
 
 export const BACKUP_FORMAT_VERSION = 1;
 export const BACKUP_APP_ID = 'mindmap-app';
+export const IMPORTED_COPY_SUFFIX = '（コピー）';
+
+function isBackupReason(value: unknown): value is SyncBackup['reason'] {
+  return value === 'initial-download' || value === 'remote-update' || value === 'sync-conflict';
+}
 
 export class BackupFileError extends Error {
   constructor(message: string) {
@@ -20,13 +25,28 @@ export interface BackupAsset {
   dataBase64: string;
 }
 
-/** Current maps and their images. Sync bookkeeping and the device role are not included. */
+/** Recovery snapshot kept beside the live maps. Asset bytes stay inside this record. */
+export interface BackupSyncBackup {
+  id: string;
+  createdAt: number;
+  mapId: string | null;
+  reason: SyncBackup['reason'];
+  docs: MindMapDoc[];
+  assets: BackupAsset[];
+}
+
+/**
+ * Current maps, their images, and optional recovery backups.
+ * `syncBackups` is omitted by files written before it existed. formatVersion stays 1
+ * so those files still load, and a reader that ignores unknown fields can still load the maps.
+ */
 export interface BackupFile {
   formatVersion: typeof BACKUP_FORMAT_VERSION;
   app: typeof BACKUP_APP_ID;
   exportedAt: string;
   maps: MindMapDoc[];
   assets: BackupAsset[];
+  syncBackups?: BackupSyncBackup[];
 }
 
 export interface ImportResult {
@@ -183,13 +203,47 @@ export function parseBackupFile(input: unknown): BackupFile {
       throw new BackupFileError(`画像の所属マップがバックアップにないため、読み込みを中止しました。${UNCHANGED}`);
     }
   }
+  const syncBackups = file.syncBackups == null ? [] : assertSyncBackups(file.syncBackups);
   return {
     formatVersion: BACKUP_FORMAT_VERSION,
     app: BACKUP_APP_ID,
     exportedAt: typeof file.exportedAt === 'string' ? file.exportedAt : new Date(0).toISOString(),
     maps,
     assets,
+    syncBackups,
   };
+}
+
+function assertSyncBackups(value: unknown): BackupSyncBackup[] {
+  if (!Array.isArray(value)) throw new BackupFileError(BAD_FILE);
+  const rows: BackupSyncBackup[] = [];
+  const seenIds = new Set<string>();
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new BackupFileError(BAD_FILE);
+    const row = entry as Partial<BackupSyncBackup>;
+    if (typeof row.id !== 'string' || !row.id || typeof row.createdAt !== 'number' || !Number.isFinite(row.createdAt)) throw new BackupFileError(BAD_FILE);
+    if (row.mapId !== null && typeof row.mapId !== 'string') throw new BackupFileError(BAD_FILE);
+    if (!isBackupReason(row.reason)) throw new BackupFileError(BAD_FILE);
+    if (!Array.isArray(row.docs) || !Array.isArray(row.assets)) throw new BackupFileError(BAD_FILE);
+    if (seenIds.has(row.id)) throw new BackupFileError('バックアップに同じ復旧データのIDが重複しています。');
+    seenIds.add(row.id);
+    const docs = row.docs.map((doc) => assertMap(doc));
+    const assets: BackupAsset[] = [];
+    const seenAssets = new Set<string>();
+    for (const asset of row.assets) {
+      const parsed = assertAsset(asset);
+      if (seenAssets.has(parsed.id)) throw new BackupFileError('バックアップに同じ画像IDが重複しています。');
+      seenAssets.add(parsed.id);
+      assets.push(parsed);
+    }
+    for (const doc of docs) {
+      for (const assetId of referencedAssetIds(doc)) {
+        if (!seenAssets.has(assetId)) throw new BackupFileError(MISSING_IMAGE);
+      }
+    }
+    rows.push({ id: row.id, createdAt: row.createdAt, mapId: row.mapId ?? null, reason: row.reason, docs, assets });
+  }
+  return rows;
 }
 
 export async function exportBackup(local: MindMapDB = defaultDb, now = new Date()): Promise<BackupFile> {
@@ -201,19 +255,39 @@ export async function exportBackup(local: MindMapDB = defaultDb, now = new Date(
   const missing = [...referenced].filter((id) => !storedIds.has(id));
   if (missing.length) throw new BackupFileError('画像データが見つからないため、書き出しを中止しました。');
   const assets = stored.filter((asset) => mapIds.has(asset.mapId) || referenced.has(asset.id));
+  const storedById = new Map(stored.map((asset) => [asset.id, asset]));
+  const syncBackups = await local.syncBackups.toArray();
   return {
     formatVersion: BACKUP_FORMAT_VERSION,
     app: BACKUP_APP_ID,
     exportedAt: now.toISOString(),
     maps,
-    assets: await Promise.all(assets.map(async (asset) => ({
-      id: asset.id,
-      mapId: asset.mapId,
-      type: asset.type,
-      createdAt: asset.createdAt,
-      dataBase64: await blobToBase64(asset.blob),
-    }))),
+    assets: await Promise.all(assets.map((asset) => encodeAsset(asset))),
+    syncBackups: await Promise.all(syncBackups.map(async (row) => {
+      const embedded = new Map(row.assets.map((asset) => [asset.id, asset]));
+      const missing = row.docs.flatMap((doc) => referencedAssetIds(doc)).filter((id) => !embedded.has(id) && !storedById.has(id));
+      if (missing.length) throw new BackupFileError('復旧用バックアップの画像が見つからないため、書き出しを中止しました。');
+      const rowAssets = [...embedded.values()];
+      const included = new Set(embedded.keys());
+      for (const id of row.docs.flatMap((doc) => referencedAssetIds(doc))) {
+        if (included.has(id)) continue;
+        included.add(id);
+        rowAssets.push(storedById.get(id)!);
+      }
+      return {
+        id: row.id,
+        createdAt: row.createdAt,
+        mapId: row.mapId,
+        reason: row.reason,
+        docs: structuredClone(row.docs),
+        assets: await Promise.all(rowAssets.map((asset) => encodeAsset(asset))),
+      };
+    })),
   };
+}
+
+async function encodeAsset(asset: MapAsset): Promise<BackupAsset> {
+  return { id: asset.id, mapId: asset.mapId, type: asset.type, createdAt: asset.createdAt, dataBase64: await blobToBase64(asset.blob) };
 }
 
 function remapNode(node: MindNode, assetIdMap: Map<string, string>): MindNode {
@@ -253,7 +327,10 @@ export async function importBackupAsCopies(
     const id = createCopyId();
     const nodes: Record<string, MindNode> = {};
     for (const [nodeId, node] of Object.entries(map.nodes)) nodes[nodeId] = remapNode(node, assetIdMap);
-    return { sourceId: map.id, copy: { ...map, id, nodes } };
+    const titled = setTitle({ ...map, nodes }, `${map.title}${IMPORTED_COPY_SUFFIX}`);
+    const copy: MindMapDoc = { ...titled, id };
+    delete copy.pinned;
+    return { sourceId: map.id, copy };
   });
   const newMapId = new Map(copies.map((entry) => [entry.sourceId, entry.copy.id]));
   const assetRows: MapAsset[] = file.assets.map((asset) => {
@@ -269,10 +346,26 @@ export async function importBackupAsCopies(
     };
   });
 
+  const recoveryRows: SyncBackup[] = (file.syncBackups ?? []).map((row) => ({
+    id: createCopyId(),
+    createdAt: row.createdAt,
+    mapId: row.mapId,
+    reason: row.reason,
+    docs: row.docs,
+    assets: row.assets.map((asset) => ({
+      id: asset.id,
+      mapId: asset.mapId,
+      blob: blobFromBytes(base64ToBytes(asset.dataBase64), asset.type || 'application/octet-stream'),
+      type: asset.type || 'application/octet-stream',
+      createdAt: asset.createdAt,
+    })),
+  }));
+
   try {
-    await local.transaction('rw', local.maps, local.assets, async () => {
+    await local.transaction('rw', [local.maps, local.assets, local.syncBackups], async () => {
       if (copies.length) await local.maps.bulkAdd(copies.map((entry) => entry.copy));
       if (assetRows.length) await local.assets.bulkAdd(assetRows);
+      if (recoveryRows.length) await local.syncBackups.bulkAdd(recoveryRows);
     });
   } catch (error) {
     if (error instanceof BackupFileError) throw error;

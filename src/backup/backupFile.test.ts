@@ -36,8 +36,8 @@ describe('backup export and import', () => {
     expect(file.maps.map((map) => map.title)).toEqual(['往復']);
     expect(file.assets.map((asset) => asset.id)).toEqual(['img-1']);
     expect(file.assets[0].dataBase64.length).toBeGreaterThan(0);
+    expect(file.syncBackups?.map((row) => row.docs.map((doc) => doc.title))).toEqual([['Only in recovery']]);
     const serialized = JSON.stringify(file);
-    expect(serialized).not.toContain('Only in recovery');
     expect(serialized).not.toContain('deviceSettings');
     expect(serialized).not.toContain('"role"');
 
@@ -52,7 +52,9 @@ describe('backup export and import', () => {
     expect(imported.addedCount).toBe(1);
     expect(imported.addedMapIds[0]).not.toBe(doc.id);
     const copy = (await target.maps.get(imported.addedMapIds[0]))!;
-    expect(copy.title).toBe('往復');
+    expect(copy.title).toBe('往復（コピー）');
+    expect(copy.nodes[copy.rootId].text).toBe('往復（コピー）');
+    expect(copy.pinned).toBeUndefined();
     expect(copy.nodes[child.id].text).toBe('子タスク');
     expect(copy.nodes[child.id].note).toBe('メモ');
     expect(copy.nodes[copy.rootId].children).toEqual([child.id]);
@@ -71,6 +73,11 @@ describe('backup export and import', () => {
     expect((await target.maps.get(keep.id))?.title).toBe('残す');
     expect(await target.maps.get(doc.id)).toBeUndefined();
     expect((await source.maps.get(doc.id))?.title).toBe('往復');
+    expect((await target.maps.toArray()).filter((map) => map.title === '往復（コピー）')).toHaveLength(2);
+    const recovery = await target.syncBackups.toArray();
+    expect(recovery).toHaveLength(2);
+    expect(recovery.map((row) => row.id)).not.toContain('backup-1');
+    expect(recovery.flatMap((row) => row.docs.map((item) => item.title))).toEqual(['Only in recovery', 'Only in recovery']);
   });
 
   it('rejects a broken file or a newer format and leaves the database unchanged', async () => {
@@ -98,6 +105,66 @@ describe('backup export and import', () => {
     await expect(importBackupAsCopies({ formatVersion: 9, maps: [], assets: [] }, local)).rejects.toThrow(/新しいバージョン（9）/);
     await expect(importBackupAsCopies(file, local, () => keep.id)).rejects.toThrow(/変更していません/);
     expect(await local.maps.toArray()).toEqual(before);
+  });
+
+  it('keeps an older file without syncBackups readable and adds an unpinned copy', async () => {
+    const local = newDb();
+    const existing = { ...createMap('残す'), pinned: true };
+    await local.maps.add(existing);
+    await local.syncBackups.add({ id: 'already', createdAt: 4, mapId: existing.id, reason: 'remote-update', docs: [createMap('既存の復旧')], assets: [] });
+    const legacy = {
+      formatVersion: 1,
+      app: 'mindmap-app',
+      exportedAt: '2026-12-01T00:00:00.000Z',
+      maps: [{ ...createMap('古いファイル'), pinned: true }],
+      assets: [],
+    };
+    const result = await importBackupAsCopies(legacy, local);
+    const copy = (await local.maps.get(result.addedMapIds[0]))!;
+    expect(copy.title).toBe('古いファイル（コピー）');
+    expect(copy.nodes[copy.rootId].text).toBe('古いファイル（コピー）');
+    expect(copy.pinned).toBeUndefined();
+    expect((await local.maps.get(existing.id))?.title).toBe('残す');
+    expect((await local.maps.get(existing.id))?.pinned).toBe(true);
+    const recovery = await local.syncBackups.toArray();
+    expect(recovery).toHaveLength(1);
+    expect(recovery[0].id).toBe('already');
+    expect(recovery[0].docs[0].title).toBe('既存の復旧');
+  });
+
+  it('adds recovery backups without replacing an existing row that uses the same id', async () => {
+    const source = newDb();
+    const doc = createMap('元');
+    await source.maps.add(doc);
+    const photo = new Blob([Uint8Array.from([1, 2, 3])], { type: 'image/png' });
+    const snap = createMap('退避');
+    snap.nodes[snap.rootId] = { ...snap.nodes[snap.rootId], images: ['snap-img'] };
+    await source.syncBackups.add({
+      id: 'shared-id',
+      createdAt: 8,
+      mapId: doc.id,
+      reason: 'sync-conflict',
+      docs: [snap],
+      assets: [{ id: 'snap-img', mapId: snap.id, blob: photo, type: 'image/png', createdAt: 8 }],
+    });
+    const file = await exportBackup(source);
+    expect(file.formatVersion).toBe(1);
+    expect(file.syncBackups?.[0].assets[0].dataBase64.length).toBeGreaterThan(0);
+
+    const target = newDb();
+    const keep = createMap('残す');
+    await target.maps.add(keep);
+    await target.syncBackups.add({ id: 'shared-id', createdAt: 1, mapId: keep.id, reason: 'initial-download', docs: [createMap('消さない')], assets: [] });
+    await importBackupAsCopies(file, target);
+    const rows = await target.syncBackups.toArray();
+    expect(rows).toHaveLength(2);
+    expect(rows.find((row) => row.id === 'shared-id')?.docs[0].title).toBe('消さない');
+    const added = rows.find((row) => row.id !== 'shared-id')!;
+    expect(added.docs[0].title).toBe('退避');
+    expect(await added.assets[0].blob.text()).toBeTruthy();
+    expect([...new Uint8Array(await added.assets[0].blob.arrayBuffer())]).toEqual([1, 2, 3]);
+    expect((await target.maps.get(keep.id))?.title).toBe('残す');
+    expect((await target.maps.toArray()).some((map) => map.title === '元（コピー）')).toBe(true);
   });
 
   it('stops an export when a referenced image is missing', async () => {

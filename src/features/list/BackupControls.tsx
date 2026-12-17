@@ -51,7 +51,7 @@ export function BackupControls() {
       <section className="sync-panel" role="dialog" aria-modal="true" aria-label="バックアップ" onClick={(event) => event.stopPropagation()}>
         <button className="lightbox-close" type="button" aria-label="閉じる" onClick={() => setOpen(false)}>×</button>
         <h2>バックアップ</h2>
-        <p>すべてのマップと画像を1つのJSONファイルに書き出します。読み込むと新しいコピーとして追加され、今あるデータは上書きされません。</p>
+        <p>すべてのマップと画像を1つのJSONファイルに書き出します。同期のときに残した復旧用バックアップも含みます。読み込むと、名前の末尾に「（コピー）」を付けた新しいマップとして追加され、ピン留めは外れます。今あるデータは上書きされません。</p>
         {message && <p className="sync-message sync-synced" role="status">{message}</p>}
         {error && <p className="sync-message sync-error" role="alert">{error}</p>}
         <div className="sync-bootstrap">
