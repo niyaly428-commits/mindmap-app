@@ -1,5 +1,6 @@
 import { db as defaultDb, type MapAsset, type MindMapDB, type SyncBackup } from '../db/db';
 import type { MindMapDoc } from '../model/types';
+import { assertCanBootstrap, BIDIRECTIONAL_BLOCKED_ERROR, getDeviceSettings, markFirstSyncCompleted, UNREGISTERED_DEVICE_ERROR } from './deviceRole';
 import type { CloudMapRecord, CloudSyncRemote } from './types';
 
 const idOf = () => crypto.randomUUID();
@@ -45,15 +46,17 @@ export async function uploadLocalAsMaster(
   local: MindMapDB = defaultDb,
 ): Promise<void> {
   if (await remote.isInitialized()) throw new Error('クラウドはすでに初期化されています。上書きアップロードはできません。');
+  assertCanBootstrap(await getDeviceSettings(local));
   const documents = await local.maps.toArray();
   if (!documents.length) throw new Error('このPCにマインドマップがないため、初回アップロードを中止しました。');
   await uploadReferencedAssets(local, remote, userId, documents);
   // The server RPC atomically claims the empty account and inserts every map.
   await remote.bootstrap(documents);
-  await local.transaction('rw', local.syncMeta, local.syncTombstones, async () => {
+  await local.transaction('rw', local.syncMeta, local.syncTombstones, local.deviceSettings, async () => {
     await local.syncMeta.clear();
     await local.syncMeta.bulkPut(documents.map((doc) => ({ mapId: doc.id, syncedAt: doc.updatedAt })));
     await local.syncTombstones.clear();
+    await markFirstSyncCompleted(local);
   });
 }
 
@@ -63,6 +66,7 @@ export async function downloadCloudAsMaster(
   local: MindMapDB = defaultDb,
 ): Promise<void> {
   if (!(await remote.isInitialized())) throw new Error('クラウドに仕事PCの初回データがまだありません。ローカルデータは変更していません。');
+  if (!(await getDeviceSettings(local))) throw new Error(UNREGISTERED_DEVICE_ERROR);
   const rows = await remote.listMaps();
   const documents = rows.flatMap((row) => row.document ? [row.document] : []);
   if (!documents.length) throw new Error('クラウドに読み込めるマインドマップがありません。ローカルデータは変更していません。');
@@ -70,7 +74,7 @@ export async function downloadCloudAsMaster(
   const downloadedAssets = await downloadAssets(remote, userId, documents);
   const oldDocs = await local.maps.toArray();
   const oldAssets = await local.assets.toArray();
-  await local.transaction('rw', local.maps, local.assets, local.syncBackups, local.syncMeta, local.syncTombstones, async () => {
+  await local.transaction('rw', [local.maps, local.assets, local.syncBackups, local.syncMeta, local.syncTombstones, local.deviceSettings], async () => {
     await rememberBackup(local, oldDocs, oldAssets, 'initial-download');
     await local.maps.clear();
     await local.assets.clear();
@@ -79,6 +83,7 @@ export async function downloadCloudAsMaster(
     await local.syncTombstones.clear();
     await local.syncMeta.clear();
     await local.syncMeta.bulkPut(rows.map((row) => ({ mapId: row.mapId, syncedAt: row.updatedAt })));
+    await markFirstSyncCompleted(local);
   });
 }
 
@@ -88,6 +93,7 @@ export async function syncBidirectional(
   local: MindMapDB = defaultDb,
 ): Promise<number> {
   if (!(await remote.isInitialized())) throw new Error('初回同期の方向を選択してください。');
+  if (!(await getDeviceSettings(local))?.firstSyncCompletedAt) throw new Error(BIDIRECTIONAL_BLOCKED_ERROR);
   const [localDocs, tombstones, remoteRows, localAssets, syncMeta] = await Promise.all([
     local.maps.toArray(), local.syncTombstones.toArray(), remote.listMaps(), local.assets.toArray(), local.syncMeta.toArray(),
   ]);

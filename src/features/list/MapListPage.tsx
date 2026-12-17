@@ -5,6 +5,7 @@ import { formatDate } from '../../lib/format';
 import type { MindMapDoc, MindMapSummary } from '../../model/types';
 import { addDaysToDateKey, groupTimelineMaps, todayDateKey } from '../../model/timeline';
 import { CloudSyncControls } from '../../sync/CloudSyncControls';
+import { BackupControls } from './BackupControls';
 import { DailyReportDialog } from './DailyReportDialog';
 
 export function MapListPage() {
@@ -43,6 +44,7 @@ export function MapListPage() {
         <h1>日付別タイムライン</h1>
         <div className="list-header-actions">
           <CloudSyncControls />
+          <BackupControls />
           <button className="btn btn-primary" onClick={createToday}>今日のマップを開く／作成</button>
         </div>
       </header>
