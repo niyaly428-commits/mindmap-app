@@ -1,8 +1,20 @@
 import { create } from 'zustand';
 import type { Session } from '@supabase/supabase-js';
-import { cloudSyncConfigured, supabase } from './supabase';
+import { db } from '../db/db';
+import { cloudSyncConfigured, supabase, supabaseProjectUrl } from './supabase';
 import { supabaseRemote } from './supabaseRemote';
 import { downloadCloudAsMaster, syncBidirectional, uploadLocalAsMaster } from './syncEngine';
+import {
+  assertCanBootstrap,
+  automaticSyncMessage,
+  decideAutomaticSync,
+  getDeviceSettings,
+  saveDeviceRole,
+  UNREGISTERED_DEVICE_ERROR,
+  type DeviceRole,
+  type DeviceSettings,
+  type FirstSyncScope,
+} from './deviceRole';
 
 export type SyncStatus = 'unconfigured' | 'signed-out' | 'needs-initial-choice' | 'syncing' | 'synced' | 'offline' | 'error';
 
@@ -10,10 +22,14 @@ interface CloudSyncState {
   session: Session | null;
   status: SyncStatus;
   initialized: boolean | null;
+  device: DeviceSettings | null;
+  deviceLoaded: boolean;
   message: string;
   start: () => () => void;
   signIn: (email: string, password: string, createAccount: boolean) => Promise<void>;
   signOut: () => Promise<void>;
+  reloadDevice: () => Promise<void>;
+  registerRole: (role: DeviceRole) => Promise<void>;
   uploadMaster: () => Promise<void>;
   downloadMaster: () => Promise<void>;
   syncNow: () => Promise<void>;
@@ -22,18 +38,28 @@ interface CloudSyncState {
 let running = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
+async function readDevice(set: (partial: Partial<CloudSyncState>) => void) {
+  const device = (await getDeviceSettings(db)) ?? null;
+  set({ device, deviceLoaded: true });
+  return device;
+}
+
 async function refreshAndSync(set: (partial: Partial<CloudSyncState>) => void, get: () => CloudSyncState) {
   const session = get().session;
   if (!session) return;
+  await readDevice(set);
   if (!navigator.onLine) { set({ status: 'offline', message: 'オフラインです。ローカルデータは引き続き利用できます。' }); return; }
   if (running) return;
   running = true;
   set({ status: 'syncing', message: 'Syncing...' });
   try {
     const initialized = await supabaseRemote.isInitialized();
+    const device = await readDevice(set);
     set({ initialized });
-    if (!initialized) {
-      set({ status: 'needs-initial-choice', message: '初回同期の方向を選択してください。ローカルデータは自動送信されません。' });
+    const scope: FirstSyncScope = { userId: session.user.id, projectUrl: supabaseProjectUrl };
+    const decision = decideAutomaticSync(device, initialized, scope);
+    if (decision.action === 'block') {
+      set({ status: 'needs-initial-choice', message: automaticSyncMessage(decision, device?.role ?? null) });
       return;
     }
     const retainedVersions = await syncBidirectional(session.user.id, supabaseRemote);
@@ -52,8 +78,11 @@ export const useCloudSyncStore = create<CloudSyncState>((set, get) => ({
   session: null,
   status: cloudSyncConfigured ? 'signed-out' : 'unconfigured',
   initialized: null,
+  device: null,
+  deviceLoaded: false,
   message: cloudSyncConfigured ? 'Not signed in' : 'Cloud sync setup required',
   start: () => {
+    void readDevice(set);
     if (!supabase) return () => undefined;
     let active = true;
     const receiveSession = (session: Session | null) => {
@@ -106,12 +135,25 @@ export const useCloudSyncStore = create<CloudSyncState>((set, get) => ({
     if (error) throw new Error(error.message);
     set({ session: null, initialized: null, status: 'signed-out', message: 'Not signed in' });
   },
+  reloadDevice: async () => { await readDevice(set); },
+  registerRole: async (role) => {
+    const device = await saveDeviceRole(db, role, get().initialized);
+    set({ device, deviceLoaded: true });
+  },
   uploadMaster: async () => {
     const session = get().session;
     if (!session) throw new Error('ログインしてください。');
+    const device = await readDevice(set);
+    try {
+      assertCanBootstrap(device);
+    } catch (error) {
+      set({ status: 'needs-initial-choice', message: error instanceof Error ? error.message : '初回アップロードはできません。' });
+      throw error;
+    }
     set({ status: 'syncing', message: 'Uploading this PC as the original…' });
     try {
       await uploadLocalAsMaster(session.user.id, supabaseRemote);
+      await readDevice(set);
       set({ initialized: true, status: 'synced', message: 'This PC initialized the cloud. Synced.' });
     } catch (error) {
       set({ status: 'needs-initial-choice', message: error instanceof Error ? error.message : '初回アップロードに失敗しました。' });
@@ -121,9 +163,15 @@ export const useCloudSyncStore = create<CloudSyncState>((set, get) => ({
   downloadMaster: async () => {
     const session = get().session;
     if (!session) throw new Error('ログインしてください。');
+    const device = await readDevice(set);
+    if (!device) {
+      set({ status: 'needs-initial-choice', message: UNREGISTERED_DEVICE_ERROR });
+      throw new Error(UNREGISTERED_DEVICE_ERROR);
+    }
     set({ status: 'syncing', message: 'Downloading the cloud copy…' });
     try {
       await downloadCloudAsMaster(session.user.id, supabaseRemote);
+      await readDevice(set);
       set({ initialized: true, status: 'synced', message: 'Cloud data downloaded. This PC backup was retained.' });
     } catch (error) {
       set({ status: 'needs-initial-choice', message: error instanceof Error ? error.message : 'クラウドからの読み込みに失敗しました。ローカルデータは保持されています。' });
