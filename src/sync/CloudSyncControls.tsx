@@ -142,9 +142,11 @@ function FirstDownload({ role }: { role: DeviceRole }) {
     setExportError('');
     setExportMessage('');
     try {
-      const file = await exportBackup();
-      downloadBackupFile(file);
-      setExportMessage('バックアップを書き出しました。このまま読み込めます。');
+      const exported = await exportBackup();
+      downloadBackupFile(exported.file);
+      setExportMessage(exported.missingAssetCount
+        ? `バックアップを書き出しました。書き出しは完了しましたが、一部画像（${exported.missingAssetCount}件）が見つからず除外しました。このまま読み込めます。`
+        : 'バックアップを書き出しました。このまま読み込めます。');
     } catch (reason) {
       setExportError(reason instanceof Error ? reason.message : '書き出しに失敗しました。');
     } finally {

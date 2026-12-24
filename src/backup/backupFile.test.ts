@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MindMapDB } from '../db/db';
 import { addChild, createMap } from '../model/tree';
 import { getDeviceSettings, markFirstSyncCompleted, saveDeviceRole } from '../sync/deviceRole';
-import { BACKUP_DOWNLOAD_URL_LIFETIME_MS, backupFileDate, downloadBackupFile, exportBackup, importBackupAsCopies, parseBackupFile } from './backupFile';
+import { BACKUP_DOWNLOAD_URL_LIFETIME_MS, backupFileDate, downloadBackupFile, exportBackup, importedCopyTitle, importBackupAsCopies, parseBackupFile } from './backupFile';
+import { BACKUP_PANEL_DESCRIPTION, backupExportMessage, backupImportConfirmMessage } from '../features/list/BackupControls';
 
 const databases: MindMapDB[] = [];
 function newDb() {
@@ -31,7 +32,9 @@ describe('backup export and import', () => {
     await source.syncBackups.add({ id: 'backup-1', createdAt: 1, mapId: doc.id, reason: 'sync-conflict', docs: [createMap('Only in recovery')], assets: [] });
     await saveDeviceRole(source, 'work', true, 7);
 
-    const file = await exportBackup(source, new Date('2026-12-17T00:00:00.000Z'));
+    const exported = await exportBackup(source, new Date('2026-12-17T00:00:00.000Z'));
+    const file = exported.file;
+    expect(exported.missingAssetCount).toBe(0);
     expect(file).toMatchObject({ formatVersion: 1, app: 'mindmap-app', exportedAt: '2026-12-17T00:00:00.000Z' });
     expect(file.maps.map((map) => map.title)).toEqual(['往復']);
     expect(file.assets.map((asset) => asset.id)).toEqual(['img-1']);
@@ -75,9 +78,9 @@ describe('backup export and import', () => {
     expect((await source.maps.get(doc.id))?.title).toBe('往復');
     expect((await target.maps.toArray()).filter((map) => map.title === '往復（コピー）')).toHaveLength(2);
     const recovery = await target.syncBackups.toArray();
-    expect(recovery).toHaveLength(2);
+    expect(recovery).toHaveLength(1);
     expect(recovery.map((row) => row.id)).not.toContain('backup-1');
-    expect(recovery.flatMap((row) => row.docs.map((item) => item.title))).toEqual(['Only in recovery', 'Only in recovery']);
+    expect(recovery.flatMap((row) => row.docs.map((item) => item.title))).toEqual(['Only in recovery']);
   });
 
   it('rejects a broken file or a newer format and leaves the database unchanged', async () => {
@@ -98,7 +101,7 @@ describe('backup export and import', () => {
     })).toThrow(/マップの形式が新しいバージョン（2）/);
     expect(() => parseBackupFile({ formatVersion: 1, maps: [null], assets: [] })).toThrow(/形式が正しくありません/);
 
-    const file = await exportBackup(local);
+    const file = (await exportBackup(local)).file;
     expect(() => parseBackupFile({ ...file, assets: [] , maps: file.maps.map((map) => ({ ...map, nodes: { ...map.nodes, [map.rootId]: { ...map.nodes[map.rootId], images: ['missing'] } } })) })).toThrow(/画像が不足/);
 
     await expect(importBackupAsCopies('{', local)).rejects.toThrow(/JSON形式のバックアップ/);
@@ -147,7 +150,7 @@ describe('backup export and import', () => {
       docs: [snap],
       assets: [{ id: 'snap-img', mapId: snap.id, blob: photo, type: 'image/png', createdAt: 8 }],
     });
-    const file = await exportBackup(source);
+    const file = (await exportBackup(source)).file;
     expect(file.formatVersion).toBe(1);
     expect(file.syncBackups?.[0].assets[0].dataBase64.length).toBeGreaterThan(0);
 
@@ -167,11 +170,90 @@ describe('backup export and import', () => {
     expect((await target.maps.toArray()).some((map) => map.title === '元（コピー）')).toBe(true);
   });
 
-  it('stops an export when a referenced image is missing', async () => {
+  it('exports maps even when a referenced image is missing and reports the skipped count', async () => {
     const local = newDb();
     const map = createMap('画像なし');
     await local.maps.add({ ...map, nodes: { ...map.nodes, [map.rootId]: { ...map.nodes[map.rootId], images: ['gone'] } } });
-    await expect(exportBackup(local)).rejects.toThrow(/画像データが見つからない/);
+    const kept = createMap('残る画像');
+    await local.maps.add({ ...kept, nodes: { ...kept.nodes, [kept.rootId]: { ...kept.nodes[kept.rootId], images: ['kept-img'] } } });
+    await local.assets.add({ id: 'kept-img', mapId: kept.id, blob: new Blob([Uint8Array.from([9])], { type: 'image/png' }), type: 'image/png', createdAt: 1 });
+    const snap = createMap('復旧');
+    snap.nodes[snap.rootId] = { ...snap.nodes[snap.rootId], images: ['snap-gone'] };
+    await local.syncBackups.add({ id: 'recovery-missing', createdAt: 2, mapId: snap.id, reason: 'sync-conflict', docs: [snap], assets: [] });
+
+    const exported = await exportBackup(local);
+    expect(exported.missingAssetCount).toBe(2);
+    expect(exported.file.formatVersion).toBe(1);
+    expect(exported.file.maps).toHaveLength(2);
+    expect(exported.file.maps.find((item) => item.title === '画像なし')?.nodes[map.rootId].images).toBeUndefined();
+    expect(exported.file.maps.find((item) => item.title === '残る画像')?.nodes[kept.rootId].images).toEqual(['kept-img']);
+    expect(exported.file.assets.map((asset) => asset.id)).toEqual(['kept-img']);
+    expect(exported.file.syncBackups?.[0].docs[0].nodes[snap.rootId].images).toBeUndefined();
+    expect(() => parseBackupFile(exported.file)).not.toThrow();
+    expect(backupExportMessage(2, exported.missingAssetCount)).toContain('書き出しは完了しましたが、一部画像（2件）が見つからず除外しました。');
+
+    const target = newDb();
+    const imported = await importBackupAsCopies(exported.file, target);
+    expect(imported.addedCount).toBe(2);
+    expect((await target.maps.toArray()).map((item) => item.title)).toEqual(expect.arrayContaining(['画像なし（コピー）', '残る画像（コピー）']));
+  });
+
+  it('does not add the same recovery backup twice when the same file is imported again', async () => {
+    const source = newDb();
+    const doc = createMap('元');
+    await source.maps.add(doc);
+    await source.syncBackups.add({ id: 'backup-1', createdAt: 11, mapId: doc.id, reason: 'remote-update', docs: [createMap('復旧内容')], assets: [] });
+    const file = (await exportBackup(source)).file;
+
+    const target = newDb();
+    await importBackupAsCopies(file, target);
+    await importBackupAsCopies(file, target);
+    expect(await target.maps.count()).toBe(2);
+    const recovery = await target.syncBackups.toArray();
+    expect(recovery).toHaveLength(1);
+    expect(recovery[0].createdAt).toBe(11);
+    expect(recovery[0].reason).toBe('remote-update');
+    expect(recovery[0].docs[0].title).toBe('復旧内容');
+    expect(recovery[0].id).not.toBe('backup-1');
+  });
+
+  it('does not stack the copy suffix and names a blank title 無題（コピー）', async () => {
+    expect(importedCopyTitle('旅行（コピー）')).toBe('旅行（コピー）');
+    expect(importedCopyTitle('')).toBe('無題（コピー）');
+    expect(importedCopyTitle('   ')).toBe('無題（コピー）');
+    expect(importedCopyTitle('旅行')).toBe('旅行（コピー）');
+
+    const local = newDb();
+    const already = createMap('旅行（コピー）');
+    const blankBase = createMap('placeholder');
+    const blank = { ...blankBase, title: '  ', nodes: { ...blankBase.nodes, [blankBase.rootId]: { ...blankBase.nodes[blankBase.rootId], text: '  ' } } };
+    await importBackupAsCopies({
+      formatVersion: 1,
+      app: 'mindmap-app',
+      exportedAt: '2026-12-01T00:00:00.000Z',
+      maps: [already, blank],
+      assets: [],
+    }, local);
+    const copies = await local.maps.toArray();
+    const alreadyCopy = copies.find((map) => map.title === '旅行（コピー）')!;
+    const blankCopy = copies.find((map) => map.title === '無題（コピー）')!;
+    expect(alreadyCopy.nodes[alreadyCopy.rootId].text).toBe('旅行（コピー）');
+    expect(blankCopy.nodes[blankCopy.rootId].text).toBe('無題（コピー）');
+    expect(copies.map((map) => map.title)).toEqual(expect.arrayContaining(['旅行（コピー）', '無題（コピー）']));
+    expect(copies).toHaveLength(2);
+  });
+
+  it('aligns the import confirmation with the backup panel description', () => {
+    const confirm = backupImportConfirmMessage('mindmap-backup.json', 3);
+    for (const text of [BACKUP_PANEL_DESCRIPTION, confirm]) {
+      expect(text).toContain('（コピー）');
+      expect(text).toContain('ピン留め');
+      expect(text).toContain('上書き');
+      expect(text).toContain('復旧用バックアップ');
+    }
+    expect(confirm).toContain('新しいコピーとして追加');
+    expect(confirm).toContain('mindmap-backup.json');
+    expect(confirm).toContain('3件');
   });
 
   it('names the file with the local calendar date, which is the next JST day while UTC is still the previous day', () => {
